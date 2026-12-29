@@ -130,14 +130,14 @@ polyagent sandbox policy show
 polyagent sandbox policy set --expected-revision "$revision" --file policy.json
 ```
 
-`sandbox list` groups the current account's sessions by workspace and shows
+`sandbox list` reads the owner-scoped `/api/sandboxes/usage` endpoint and shows
 current sandboxes by default. `--status` filters running, sleeping,
 transitioning, or needs-inspection entries; released or absent workspaces are
 not part of this view (use `workspaces list` for the project directory). JSON
-includes the workspace fields and linked session details, plus usage counts
-`current`, `running`, `sleeping`, `transitioning`, `needs_inspection`,
-`files_saved`, and `active_tasks`. The command uses the signed-in account's
-session/workspace APIs; it does not call deployment-wide administrator routes.
+includes the owner-facing workspace entries, linked session details, and usage
+counts `current`, `running`, `sleeping`, `transitioning`, `needs_inspection`,
+`files_saved`, and `active_tasks`. The command does not call deployment-wide
+administrator routes.
 
 For a user policy update, use the `current.revision` from
 `sandbox policy show` and pass a JSON object containing

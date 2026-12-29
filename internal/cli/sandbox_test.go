@@ -80,55 +80,52 @@ func TestSandboxReleaseWaitsForOperationWithWorkspaceGeneration(t *testing.T) {
 	}
 }
 
-func TestSandboxListUsesOwnerSessionsAndWorkspaces(t *testing.T) {
-	output, err := runAgainst(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/sessions":
-			if r.URL.Query().Get("limit") != "50" {
-				t.Errorf("unexpected session page limit: %s", r.URL.Query().Get("limit"))
-			}
-			switch r.URL.Query().Get("offset") {
-			case "0":
-				fmt.Fprint(w, `{"sessions":[{"id":"sess-a","title":"A","status":"active"}],"has_more":true}`)
-			case "1":
-				fmt.Fprint(w, `{"sessions":[{"id":"sess-b","title":"B","status":"ended"},{"id":"sess-c","title":"C","status":"active"}],"has_more":false}`)
-			default:
-				t.Errorf("unexpected session page offset: %s", r.URL.Query().Get("offset"))
-				http.NotFound(w, r)
-			}
-		case "/api/sessions/sess-a/workspace", "/api/sessions/sess-b/workspace":
-			fmt.Fprint(w, `{"workspace":{"workspace_id":"ws-a","phase":"WORKSPACE_PHASE_READY","save_state":"WORKSPACE_SAVE_STATE_SAVED","generation":"2","active_tasks":"1","idle_deadline":"2026-12-29T20:00:00Z"}}`)
-		case "/api/sessions/sess-c/workspace":
-			fmt.Fprint(w, `{"workspace":{"workspace_id":"ws-c","phase":"WORKSPACE_PHASE_UNKNOWN"}}`)
-		default:
+func TestSandboxListUsesOwnerUsageEndpoint(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/sandboxes/usage" {
 			t.Errorf("unexpected API path: %s", r.URL.Path)
 			http.NotFound(w, r)
+			return
 		}
-	}, "sandbox", "list", "--json")
+		fmt.Fprint(w, `{
+			"entries": [
+				{"title":"Recent chat","workspace":{"workspace_id":"ws-1","phase":"WORKSPACE_PHASE_READY","save_state":"WORKSPACE_SAVE_STATE_SAVED","active_tasks":"2"},"sessions":[{"session_id":"sess-a","title":"Recent chat"}]},
+				{"workspace":{"workspace_id":"ws-2","phase":"WORKSPACE_PHASE_SLEEPING","save_state":"WORKSPACE_SAVE_STATE_NEVER_SAVED"},"sessions":[]},
+				{"workspace":{"workspace_id":"ws-3","phase":"WORKSPACE_PHASE_RELEASED","save_state":"WORKSPACE_SAVE_STATE_SAVED"},"sessions":[]}
+			],
+			"counts":{"current":"2","running":"1","sleeping":"1","transitioning":"0","needs_inspection":"0","files_saved":"2","active_tasks":"2"}
+		}`)
+	}
+	output, err := runAgainst(t, handler, "sandbox", "list", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var result struct {
 		Entries []struct {
+			Title     string         `json:"title"`
 			Workspace map[string]any `json:"workspace"`
-			Sessions  []struct {
-				SessionID string `json:"session_id"`
-			} `json:"sessions"`
 		} `json:"entries"`
 		Counts map[string]int `json:"counts"`
 	}
 	if err := json.Unmarshal([]byte(output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Entries) != 2 || len(result.Entries[0].Sessions) != 2 {
+	if len(result.Entries) != 2 || result.Entries[0].Title != "Recent chat" || result.Entries[0].Workspace["workspace_id"] != "ws-1" {
 		t.Fatalf("unexpected entries: %s", output)
 	}
-	if result.Entries[0].Workspace["workspace_id"] != "ws-a" || !strings.Contains(output, `"idle_deadline":"2026-12-29T20:00:00Z"`) {
-		t.Fatalf("workspace fields were not preserved: %s", output)
-	}
-	if result.Counts["current"] != 2 || result.Counts["running"] != 1 || result.Counts["needs_inspection"] != 1 ||
-		result.Counts["files_saved"] != 1 || result.Counts["active_tasks"] != 1 {
+	if result.Counts["current"] != 2 || result.Counts["running"] != 1 || result.Counts["sleeping"] != 1 ||
+		result.Counts["files_saved"] != 2 || result.Counts["active_tasks"] != 2 {
 		t.Fatalf("unexpected counts: %+v", result.Counts)
+	}
+	filtered, err := runAgainst(t, handler, "sandbox", "list", "--json", "--status", "running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(filtered), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Entries) != 1 || result.Entries[0].Workspace["workspace_id"] != "ws-1" {
+		t.Fatalf("status filter did not select the running sandbox: %s", filtered)
 	}
 }
 

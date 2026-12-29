@@ -22,7 +22,7 @@ import (
 
 const (
 	ownedWorkspacesPath = "/api/workspaces"
-	ownerSessionsPath   = "/api/sessions"
+	sandboxUsagePath    = "/api/sandboxes/usage"
 	sandboxPolicyPath   = "/api/sandboxes/policy"
 )
 
@@ -103,14 +103,22 @@ type sandboxWorkspace struct {
 type sandboxSession struct {
 	SessionID string `json:"session_id"`
 	Title     string `json:"title,omitempty"`
-	Status    string `json:"status,omitempty"`
 }
 
-type sandboxEntry struct {
-	key       string
-	workspace sandboxWorkspace
-	raw       json.RawMessage
-	sessions  []sandboxSession
+type sandboxUsageEntry struct {
+	Title     string           `json:"title"`
+	Workspace sandboxWorkspace `json:"workspace"`
+	Sessions  []sandboxSession `json:"sessions"`
+}
+
+type sandboxUsageCounts struct {
+	Current         int `json:"current"`
+	Running         int `json:"running"`
+	Sleeping        int `json:"sleeping"`
+	Transitioning   int `json:"transitioning"`
+	NeedsInspection int `json:"needs_inspection"`
+	FilesSaved      int `json:"files_saved"`
+	ActiveTasks     int `json:"active_tasks"`
 }
 
 func sandboxStatus(phase string) string {
@@ -128,110 +136,47 @@ func sandboxStatus(phase string) string {
 	return "needs-inspection"
 }
 
-type cliSession struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Status string `json:"status"`
-}
-
-func readSessionPages(ctx context.Context, api platform.API) ([]cliSession, error) {
-	sessions := []cliSession{}
-	offset := 0
-	for {
-		data, err := api.JSON(ctx, http.MethodGet, ownerSessionsPath+"?limit=50&offset="+strconv.Itoa(offset), nil)
-		if err != nil {
-			return nil, err
-		}
-		var page struct {
-			Sessions []cliSession `json:"sessions"`
-			HasMore  bool         `json:"has_more"`
-		}
-		if err := json.Unmarshal(data, &page); err != nil {
-			return nil, err
-		}
-		sessions = append(sessions, page.Sessions...)
-		if !page.HasMore || len(page.Sessions) == 0 {
-			return sessions, nil
-		}
-		offset += len(page.Sessions)
-	}
-}
-
 func sandboxList(ctx context.Context, args []string, api platform.API, out, errOut io.Writer) error {
 	flags := flag.NewFlagSet("sandbox list", flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	filter := flags.String("status", "current", "current, running, sleeping, transitioning, or needs-inspection")
-	asJSON := flags.Bool("json", false, "print JSON, including workspace fields and linked sessions")
+	asJSON := flags.Bool("json", false, "print JSON, including workspace fields, sessions, and usage counts")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || !slices.Contains([]string{"current", "running", "sleeping", "transitioning", "needs-inspection"}, *filter) {
 		return errors.New("usage: polyagent sandbox list [--status <filter>] [--json]")
 	}
-	sessions, err := readSessionPages(ctx, api)
+	data, err := api.JSON(ctx, http.MethodGet, sandboxUsagePath, nil)
 	if err != nil {
 		return err
 	}
-	entries := map[string]*sandboxEntry{}
-	order := make([]string, 0)
-	failures := 0
-	var lastErr error
-	for _, session := range sessions {
-		raw, err := api.JSON(ctx, http.MethodGet, workspacePath(session.ID), nil)
-		if err != nil {
-			failures++
-			lastErr = err
-			continue
-		}
-		var response struct {
-			Workspace json.RawMessage `json:"workspace"`
-		}
-		if err := json.Unmarshal(raw, &response); err != nil || len(response.Workspace) == 0 || string(response.Workspace) == "null" {
-			failures++
-			lastErr = errors.New("workspace status is unavailable")
-			continue
-		}
-		var workspace sandboxWorkspace
-		if err := json.Unmarshal(response.Workspace, &workspace); err != nil {
+	var payload struct {
+		Entries []json.RawMessage          `json:"entries"`
+		Counts  map[string]json.RawMessage `json:"counts"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	counts, err := parseSandboxUsageCounts(payload.Counts)
+	if err != nil {
+		return err
+	}
+	type listedEntry struct {
+		raw       json.RawMessage
+		title     string
+		workspace string
+		status    string
+		files     string
+		sessions  int
+	}
+	shown := make([]listedEntry, 0, len(payload.Entries))
+	for _, raw := range payload.Entries {
+		var entry sandboxUsageEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
 			return err
 		}
-		key := workspace.ID
-		if key == "" {
-			key = session.ID
-		}
-		entry := entries[key]
-		if entry == nil {
-			entry = &sandboxEntry{key: key, workspace: workspace, raw: response.Workspace}
-			entries[key] = entry
-			order = append(order, key)
-		}
-		entry.sessions = append(entry.sessions, sandboxSession{SessionID: session.ID, Title: session.Title, Status: session.Status})
-	}
-	if len(sessions) > 0 && len(entries) == 0 && lastErr != nil {
-		return lastErr
-	}
-	if failures > 0 {
-		fmt.Fprintf(errOut, "warning: %d workspace status requests failed\n", failures)
-	}
-	counts := map[string]int{"current": 0, "running": 0, "sleeping": 0, "transitioning": 0, "needs_inspection": 0, "files_saved": 0, "active_tasks": 0}
-	shown := make([]*sandboxEntry, 0, len(order))
-	for _, key := range order {
-		entry := entries[key]
-		status := sandboxStatus(entry.workspace.Phase)
-		if status != "inactive" {
-			counts["current"]++
-			if status == "needs-inspection" {
-				counts["needs_inspection"]++
-			} else {
-				counts[status]++
-			}
-		}
-		if entry.workspace.SaveState == "WORKSPACE_SAVE_STATE_SAVED" {
-			counts["files_saved"]++
-		}
-		if tasks, err := strconv.Atoi(entry.workspace.ActiveTasks); err == nil && tasks > 0 {
-			counts["active_tasks"] += tasks
-		}
+		status := sandboxStatus(entry.Workspace.Phase)
 		if *filter == "current" {
 			if status == "inactive" {
 				continue
@@ -239,35 +184,78 @@ func sandboxList(ctx context.Context, args []string, api platform.API, out, errO
 		} else if status != *filter {
 			continue
 		}
-		shown = append(shown, entry)
+		title := entry.Title
+		if title == "" && entry.Workspace.ID != "" {
+			short := entry.Workspace.ID
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			title = "Project " + short
+		}
+		if title == "" {
+			title = "-"
+		}
+		title = strings.NewReplacer("\t", " ", "\n", " ", "\r", " ").Replace(title)
+		files := strings.ToLower(strings.TrimPrefix(entry.Workspace.SaveState, "WORKSPACE_SAVE_STATE_"))
+		if files == "" {
+			files = "-"
+		}
+		workspace := entry.Workspace.ID
+		if workspace == "" {
+			workspace = "-"
+		}
+		shown = append(shown, listedEntry{
+			raw: raw, title: title, workspace: workspace, status: status, files: files, sessions: len(entry.Sessions),
+		})
 	}
 	if *asJSON {
-		type jsonEntry struct {
-			Workspace json.RawMessage  `json:"workspace"`
-			Sessions  []sandboxSession `json:"sessions,omitempty"`
-		}
-		rows := make([]jsonEntry, 0, len(shown))
+		rows := make([]json.RawMessage, 0, len(shown))
 		for _, entry := range shown {
-			rows = append(rows, jsonEntry{Workspace: entry.raw, Sessions: entry.sessions})
+			rows = append(rows, entry.raw)
 		}
 		return json.NewEncoder(out).Encode(struct {
-			Entries []jsonEntry    `json:"entries"`
-			Counts  map[string]int `json:"counts"`
+			Entries []json.RawMessage  `json:"entries"`
+			Counts  sandboxUsageCounts `json:"counts"`
 		}{Entries: rows, Counts: counts})
 	}
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(writer, "WORKSPACE\tSTATUS\tFILES\tSESSIONS")
+	fmt.Fprintln(writer, "PROJECT\tWORKSPACE\tSTATUS\tFILES\tSESSIONS")
 	for _, entry := range shown {
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%d\n", entry.key, sandboxStatus(entry.workspace.Phase),
-			strings.ToLower(strings.TrimPrefix(entry.workspace.SaveState, "WORKSPACE_SAVE_STATE_")), len(entry.sessions))
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\n", entry.title, entry.workspace, entry.status, entry.files, entry.sessions)
 	}
 	if err := writer.Flush(); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(out, "\nCurrent: %d  Running: %d  Sleeping: %d  Transitioning: %d  Need inspection: %d\nFiles saved: %d  Active tasks: %d\n",
-		counts["current"], counts["running"], counts["sleeping"], counts["transitioning"], counts["needs_inspection"],
-		counts["files_saved"], counts["active_tasks"])
+		counts.Current, counts.Running, counts.Sleeping, counts.Transitioning, counts.NeedsInspection,
+		counts.FilesSaved, counts.ActiveTasks)
 	return err
+}
+
+func parseSandboxUsageCounts(raw map[string]json.RawMessage) (sandboxUsageCounts, error) {
+	var counts sandboxUsageCounts
+	fields := map[string]*int{
+		"current":          &counts.Current,
+		"running":          &counts.Running,
+		"sleeping":         &counts.Sleeping,
+		"transitioning":    &counts.Transitioning,
+		"needs_inspection": &counts.NeedsInspection,
+		"files_saved":      &counts.FilesSaved,
+		"active_tasks":     &counts.ActiveTasks,
+	}
+	for name, target := range fields {
+		value, ok := raw[name]
+		if !ok || string(value) == "null" {
+			continue
+		}
+		text := strings.TrimSpace(strings.Trim(string(value), "\""))
+		parsed, err := strconv.Atoi(text)
+		if err != nil {
+			return counts, fmt.Errorf("invalid %s count", name)
+		}
+		*target = parsed
+	}
+	return counts, nil
 }
 
 func workspacePath(sessionID string) string {
