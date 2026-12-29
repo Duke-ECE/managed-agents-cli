@@ -49,6 +49,7 @@ polyagent agents clone <agent-id>
 polyagent agents archive <agent-id>
 
 polyagent sessions list
+polyagent sessions create --agent <agent-id> [--workspace <workspace-id>]
 polyagent sessions show <session-id>
 polyagent sessions rename <session-id> "New title"
 polyagent sessions end <session-id>
@@ -83,6 +84,58 @@ Archive, end, delete, and revoke ask for confirmation; pass `--yes` in scripts. 
 
 The `chat` command streams text and prints the session ID to stderr so you can continue it. If the stream ends before a `done` event, inspect `sessions show <id>` before resending: the currently deployed API does not deduplicate chat submissions.
 
+## Workspaces and sandboxes
+
+These commands use the workspace lifecycle endpoints enabled by the local
+Alibaba Compose profile. Use the same account and API endpoint as the web
+console.
+
+```sh
+polyagent workspaces list --json
+polyagent sessions create --agent "$agent_id" --workspace "$workspace_id"
+polyagent chat --events --session "$session_id" "Read the workspace marker"
+polyagent sandbox show "$session_id"
+polyagent sandbox pause --wait "$session_id"
+polyagent sandbox resume --wait "$session_id"
+polyagent sandbox release --wait --yes "$session_id"
+polyagent sessions end "$session_id" --yes
+```
+
+Omit `--workspace` to use the deployment's default binding for a new session.
+You can also pass `--workspace` directly to `chat --agent`. An existing session
+keeps its original workspace. The create command returns the session ID as
+JSON so scripts can record the binding before sending a turn.
+
+`chat --events` emits newline-delimited JSON. The initial `session` event
+contains the session ID, followed by streamed events including `text_delta`,
+`tool_call`, `tool_result`, and `done`. Tool event payloads can contain
+workspace data. The process exits with an error when a turn fails or ends
+without `done`. When asserting saved history in local integration tests,
+poll `sessions show` briefly after `done` because the runtime writes the
+transcript asynchronously.
+
+Sandbox actions use the current workspace generation and return an operation
+ID. `--wait` polls until success or failure, with a default timeout of four
+minutes. Check an accepted operation with
+`polyagent sandbox operation <session-id> <operation-id>`.
+`release` requests save and release for the shared workspace's compute.
+
+Administrators can inspect the same inventory and policy as the web console:
+
+```sh
+polyagent sandbox list --status all --json
+polyagent sandbox list --status sleeping
+polyagent sandbox policy show
+polyagent sandbox policy set --expected-revision "$revision" --file policy.json
+```
+
+Inventory defaults to current instances, including transitions and uncertain
+state. Use `all` to include released or unused workspaces. JSON includes
+linked sessions and lifecycle timestamps. For a policy update, use the
+`current.revision` from `sandbox policy show` and edit the
+`current.policy` object as your input. The server validates the revision
+and values, and applies the saved policy to newly created instances.
+
 ## Development
 
 ```sh
@@ -92,5 +145,12 @@ GOTOOLCHAIN=local go test ./...
 ```
 
 Public service settings default to production and can be overridden for a staging environment with `MANAGED_AGENTS_API_URL`, `MANAGED_AGENTS_SUPABASE_URL`, and `MANAGED_AGENTS_SUPABASE_ANON_KEY`. The built-in anon key is public and used only to call Supabase Auth; no service-role key is part of this CLI.
+
+Set `MANAGED_AGENTS_API_URL=http://localhost:5173` for local Compose and
+supply the staging Supabase URL and anon key. Set
+`MANAGED_AGENTS_SESSION_FILE` to a separate private path before signing in to
+isolate testing credentials. Unset it to use the default user session file.
+Email/password login works while Compose is using the browser OAuth callback
+port.
 
 The source of truth for the CLI's scope and release status is [requirement 0003](https://github.com/Duke-ECE/managed-agents-design/tree/feat/third-party-chat-sdk/requirements/0003-managed-agents-cli).

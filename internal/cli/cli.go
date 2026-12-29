@@ -30,13 +30,21 @@ Usage:
   polyagent account email <address>
   polyagent account password
   polyagent agents list|show <id>|create --file <path>|clone <id>|archive <id> [--yes]
+  polyagent sessions create --agent <id> [--workspace <id>]
   polyagent sessions list|show <id>|rename <id> <title>|end <id>|delete <id> [--yes]
   polyagent keys list|create <name>|revoke <id> [--yes]
-  polyagent chat (--agent <id> | --session <id>) <message>
+  polyagent chat [--events] (--agent <id> [--workspace <id>] | --session <id>) <message>
+  polyagent workspaces list [--json]
+  polyagent sandbox list [--status <filter>] [--json]
+  polyagent sandbox show <session-id>
+  polyagent sandbox pause|resume|release [--wait] [--timeout <duration>] [--yes] <session-id>
+  polyagent sandbox operation <session-id> <operation-id>
+  polyagent sandbox policy show
+  polyagent sandbox policy set --expected-revision <revision> --file <path|->
 
 Environment overrides:
   MANAGED_AGENTS_API_URL, MANAGED_AGENTS_SUPABASE_URL,
-  MANAGED_AGENTS_SUPABASE_ANON_KEY
+  MANAGED_AGENTS_SUPABASE_ANON_KEY, MANAGED_AGENTS_SESSION_FILE
 `
 
 func Main() {
@@ -117,6 +125,10 @@ func run(ctx context.Context, args []string, auth platform.Auth, api platform.AP
 		return keys(ctx, args[1:], api, in, out, errOut)
 	case "chat":
 		return chat(ctx, args[1:], api, out, errOut)
+	case "workspaces":
+		return workspaces(ctx, args[1:], api, out, errOut)
+	case "sandbox":
+		return sandbox(ctx, args[1:], api, in, out, errOut)
 	default:
 		return fmt.Errorf("unknown command %q; run polyagent help", args[0])
 	}
@@ -253,9 +265,21 @@ func agents(ctx context.Context, args []string, api platform.API, in io.Reader, 
 
 func sessions(ctx context.Context, args []string, api platform.API, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: polyagent sessions list|show|rename|end|delete")
+		return errors.New("usage: polyagent sessions create|list|show|rename|end|delete")
 	}
 	switch args[0] {
+	case "create":
+		flags := flag.NewFlagSet("sessions create", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		agent := flags.String("agent", "", "accessible agent ID")
+		workspace := flags.String("workspace", "", "owned workspace ID")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *agent == "" || flags.NArg() != 0 {
+			return errors.New("usage: polyagent sessions create --agent <id> [--workspace <id>]")
+		}
+		return requestJSON(ctx, api, http.MethodPost, "/api/sessions", sessionRequest{AgentID: *agent, WorkspaceID: *workspace}, out)
 	case "list":
 		if len(args) != 1 {
 			return errors.New("usage: polyagent sessions list")
@@ -327,20 +351,27 @@ func keys(ctx context.Context, args []string, api platform.API, in io.Reader, ou
 	}
 }
 
+type sessionRequest struct {
+	AgentID     string `json:"agent_id"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+}
+
 func chat(ctx context.Context, args []string, api platform.API, out, errOut io.Writer) error {
 	flags := flag.NewFlagSet("chat", flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	agent := flags.String("agent", "", "existing accessible agent ID")
 	session := flags.String("session", "", "existing session ID")
+	workspace := flags.String("workspace", "", "owned workspace ID for a new session")
+	events := flags.Bool("events", false, "emit newline-delimited JSON events")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if (*agent == "") == (*session == "") || flags.NArg() != 1 {
-		return errors.New("usage: polyagent chat (--agent <id> | --session <id>) <message>")
+	if (*agent == "") == (*session == "") || (*workspace != "" && *session != "") || flags.NArg() != 1 {
+		return errors.New("usage: polyagent chat [--events] (--agent <id> [--workspace <id>] | --session <id>) <message>")
 	}
 	id := *session
 	if id == "" {
-		data, err := api.JSON(ctx, http.MethodPost, "/api/sessions", map[string]string{"agent_id": *agent})
+		data, err := api.JSON(ctx, http.MethodPost, "/api/sessions", sessionRequest{AgentID: *agent, WorkspaceID: *workspace})
 		if err != nil {
 			return err
 		}
@@ -356,15 +387,65 @@ func chat(ctx context.Context, args []string, api platform.API, out, errOut io.W
 		id = created.SessionID
 		fmt.Fprintln(errOut, "Session:", id)
 	}
+	var emit func(string, json.RawMessage) error
+	if *events {
+		encoder := json.NewEncoder(out)
+		emit = func(name string, data json.RawMessage) error {
+			return encoder.Encode(struct {
+				Event string          `json:"event"`
+				Data  json.RawMessage `json:"data"`
+			}{Event: name, Data: data})
+		}
+		data, err := json.Marshal(map[string]string{"session_id": id})
+		if err != nil {
+			return err
+		}
+		if err := emit("session", data); err != nil {
+			return err
+		}
+	}
 	response, err := api.Stream(ctx, id, flags.Arg(0))
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	if emit != nil {
+		return consumeSSE(response.Body, emit)
+	}
 	return renderSSE(response.Body, out)
 }
 
 func renderSSE(body io.Reader, out io.Writer) error {
+	err := consumeSSE(body, func(event string, payload json.RawMessage) error {
+		if event != "text_delta" {
+			return nil
+		}
+		var part struct {
+			Delta   string `json:"delta"`
+			Content string `json:"content"`
+			Text    string `json:"text"`
+		}
+		if err := json.Unmarshal(payload, &part); err != nil {
+			return err
+		}
+		value := part.Delta
+		if value == "" {
+			value = part.Content
+		}
+		if value == "" {
+			value = part.Text
+		}
+		_, err := io.WriteString(out, value)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out)
+	return err
+}
+
+func consumeSSE(body io.Reader, emit func(string, json.RawMessage) error) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	event := "message"
@@ -376,26 +457,10 @@ func renderSSE(body io.Reader, out io.Writer) error {
 			return nil
 		}
 		payload := strings.Join(data, "\n")
+		if err := emit(event, json.RawMessage(payload)); err != nil {
+			return err
+		}
 		switch event {
-		case "text_delta":
-			var part struct {
-				Delta   string `json:"delta"`
-				Content string `json:"content"`
-				Text    string `json:"text"`
-			}
-			if err := json.Unmarshal([]byte(payload), &part); err != nil {
-				return err
-			}
-			value := part.Delta
-			if value == "" {
-				value = part.Content
-			}
-			if value == "" {
-				value = part.Text
-			}
-			if _, err := io.WriteString(out, value); err != nil {
-				return err
-			}
 		case "error":
 			return fmt.Errorf("chat stream error: %s", payload)
 		case "done":
@@ -429,8 +494,7 @@ func renderSSE(body io.Reader, out io.Writer) error {
 	if !done {
 		return errors.New("chat stream ended without done; inspect the transcript before retrying")
 	}
-	_, err := fmt.Fprintln(out)
-	return err
+	return nil
 }
 
 func requestJSON(ctx context.Context, api platform.API, method, path string, body any, out io.Writer) error {
@@ -438,15 +502,19 @@ func requestJSON(ctx context.Context, api platform.API, method, path string, bod
 	if err != nil {
 		return err
 	}
+	return printJSON(data, out)
+}
+
+func printJSON(data json.RawMessage, out io.Writer) error {
 	if string(data) == "null" {
-		_, err = fmt.Fprintln(out, "OK")
+		_, err := fmt.Fprintln(out, "OK")
 		return err
 	}
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, data, "", "  "); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(out, pretty.String())
+	_, err := fmt.Fprintln(out, pretty.String())
 	return err
 }
 

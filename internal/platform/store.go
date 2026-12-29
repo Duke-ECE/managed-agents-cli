@@ -22,6 +22,9 @@ type Store interface {
 }
 
 func DefaultStore() (Store, error) {
+	if path := os.Getenv("MANAGED_AGENTS_SESSION_FILE"); path != "" {
+		return FileStore{Path: path}, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
