@@ -126,6 +126,8 @@ Administrators can inspect the same inventory and policy as the web console:
 polyagent sandbox list --status all --json
 polyagent sandbox list --status sleeping
 polyagent sandbox policy show
+polyagent sandbox policy set --max-instances 2
+polyagent sandbox policy set --max-instances unlimited
 polyagent sandbox policy set --expected-revision "$revision" --file policy.json
 ```
 
@@ -135,6 +137,11 @@ linked sessions and lifecycle timestamps. For a policy update, use the
 `current.revision` from `sandbox policy show` and edit the
 `current.policy` object as your input. The server validates the revision
 and values, and applies the saved policy to newly created instances.
+
+`--max-instances` edits just the deployment instance limit using the latest
+policy revision. It defaults to unlimited on supporting deployments, shown as
+`"max_allocated_instances": "0"` in JSON. Creating, running, and sleeping
+instances count toward a finite limit. Changes affect new allocations.
 
 ## Development
 

@@ -307,7 +307,7 @@ func sandboxAction(ctx context.Context, action string, args []string, api platfo
 }
 
 func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.Reader, out, errOut io.Writer) error {
-	usage := errors.New("usage: polyagent sandbox policy show | set --expected-revision <revision> --file <path|->")
+	usage := errors.New("usage: polyagent sandbox policy show | set --max-instances <unlimited|count> | set --expected-revision <revision> --file <path|->")
 	if len(args) == 1 && args[0] == "show" {
 		return requestJSON(ctx, api, http.MethodGet, sandboxPolicyPath, nil, out)
 	}
@@ -318,10 +318,20 @@ func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.R
 	flags.SetOutput(errOut)
 	revision := flags.Int64("expected-revision", 0, "revision read from sandbox policy show")
 	path := flags.String("file", "", "policy JSON object; use - for stdin")
+	maxInstances := flags.String("max-instances", "", "deployment instance limit, or unlimited")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *path == "" || *revision <= 0 || flags.NArg() != 0 {
+	if flags.NArg() != 0 {
+		return usage
+	}
+	if *maxInstances != "" {
+		if *path != "" || *revision != 0 {
+			return usage
+		}
+		return setSandboxCapacity(ctx, api, *maxInstances, out)
+	}
+	if *path == "" || *revision <= 0 {
 		return usage
 	}
 	if *path != "-" {
@@ -340,7 +350,42 @@ func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.R
 	if len(data) > 1<<16 || json.Unmarshal(data, &policy) != nil || len(policy) == 0 {
 		return errors.New("expected a nonempty policy JSON object of at most 64 KiB")
 	}
+	return writeSandboxPolicy(ctx, api, strconv.FormatInt(*revision, 10), policy, out)
+}
+
+func setSandboxCapacity(ctx context.Context, api platform.API, input string, out io.Writer) error {
+	const field = "max_allocated_instances"
+	var limit int64
+	if !strings.EqualFold(input, "unlimited") {
+		var err error
+		limit, err = strconv.ParseInt(input, 10, 32)
+		if err != nil || limit < 0 {
+			return errors.New("max-instances must be unlimited or a nonnegative integer up to 2147483647")
+		}
+	}
+	data, err := api.JSON(ctx, http.MethodGet, sandboxPolicyPath, nil)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Current struct {
+			Revision string                     `json:"revision"`
+			Policy   map[string]json.RawMessage `json:"policy"`
+		} `json:"current"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return err
+	}
+	current := response.Current
+	if _, supported := current.Policy[field]; !supported || current.Revision == "" {
+		return errors.New("deployment instance capacity is unavailable on this server")
+	}
+	current.Policy[field] = json.RawMessage(strconv.Quote(strconv.FormatInt(limit, 10)))
+	return writeSandboxPolicy(ctx, api, current.Revision, current.Policy, out)
+}
+
+func writeSandboxPolicy(ctx context.Context, api platform.API, revision string, policy map[string]json.RawMessage, out io.Writer) error {
 	return requestJSON(ctx, api, http.MethodPut, sandboxPolicyPath, map[string]any{
-		"policy": policy, "expected_revision": strconv.FormatInt(*revision, 10), "request_id": rand.Text(),
+		"policy": policy, "expected_revision": revision, "request_id": rand.Text(),
 	}, out)
 }

@@ -125,3 +125,37 @@ func TestSandboxPolicyUsesExpectedRevision(t *testing.T) {
 		t.Fatalf("got %q, %v", output, err)
 	}
 }
+
+func TestSandboxCapacityUpdatePreservesLifecycleSettings(t *testing.T) {
+	for _, tc := range []struct{ input, encoded string }{{"2", `"2"`}, {"unlimited", `"0"`}} {
+		t.Run(tc.input, func(t *testing.T) {
+			output, err := runAgainst(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/admin/workspace-policy" {
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+				switch r.Method {
+				case http.MethodGet:
+					fmt.Fprint(w, `{"current":{"revision":"7","policy":{"idle_pause_enabled":true,"idle_timeout_seconds":"60","max_allocated_instances":"3"}}}`)
+				case http.MethodPut:
+					var body struct {
+						Revision string                     `json:"expected_revision"`
+						Policy   map[string]json.RawMessage `json:"policy"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if body.Revision != "7" || string(body.Policy["max_allocated_instances"]) != tc.encoded ||
+						string(body.Policy["idle_timeout_seconds"]) != `"60"` || string(body.Policy["idle_pause_enabled"]) != "true" {
+						t.Errorf("unexpected policy update: %+v", body)
+					}
+					fmt.Fprint(w, `{"revision":{"revision":"8"}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}, "sandbox", "policy", "set", "--max-instances", tc.input)
+			if err != nil || !strings.Contains(output, `"8"`) {
+				t.Fatalf("got %q, %v", output, err)
+			}
+		})
+	}
+}
