@@ -120,28 +120,32 @@ minutes. Check an accepted operation with
 `polyagent sandbox operation <session-id> <operation-id>`.
 `release` requests save and release for the shared workspace's compute.
 
-Administrators can inspect the same inventory and policy as the web console:
+Every signed-in account, including administrators, has the same sandbox
+commands. There is no deployment-wide CLI inventory or deployment policy
+editing; Projects remains the project directory and Sandbox is owner-scoped.
 
 ```sh
-polyagent sandbox list --status all --json
-polyagent sandbox list --status sleeping
+polyagent sandbox list [--status current|running|sleeping|transitioning|needs-inspection] [--json]
 polyagent sandbox policy show
-polyagent sandbox policy set --max-instances 2
-polyagent sandbox policy set --max-instances unlimited
 polyagent sandbox policy set --expected-revision "$revision" --file policy.json
 ```
 
-Inventory defaults to current instances, including transitions and uncertain
-state. Use `all` to include released or unused workspaces. JSON includes
-linked sessions and lifecycle timestamps. For a policy update, use the
-`current.revision` from `sandbox policy show` and edit the
-`current.policy` object as your input. The server validates the revision
-and values, and applies the saved policy to newly created instances.
+`sandbox list` groups the current account's sessions by workspace and shows
+current sandboxes by default. `--status` filters running, sleeping,
+transitioning, or needs-inspection entries; released or absent workspaces are
+not part of this view (use `workspaces list` for the project directory). JSON
+includes the workspace fields and linked session details, plus usage counts
+`current`, `running`, `sleeping`, `transitioning`, `needs_inspection`,
+`files_saved`, and `active_tasks`. The command uses the signed-in account's
+session/workspace APIs; it does not call deployment-wide administrator routes.
 
-`--max-instances` edits just the deployment instance limit using the latest
-policy revision. It defaults to unlimited on supporting deployments, shown as
-`"max_allocated_instances": "0"` in JSON. Creating, running, and sleeping
-instances count toward a finite limit. Changes affect new allocations.
+For a user policy update, use the `current.revision` from
+`sandbox policy show` and pass a JSON object containing
+`idle_pause_enabled`, `idle_timeout_seconds`, and `sleep_retention_seconds`.
+The server validates the revision, values, and deployment bounds, and applies
+the saved revision to newly created sandboxes. Deployment capacity, provider
+lease, archive timeout, and other deployment-owned fields are not editable
+from the CLI.
 
 ## Development
 

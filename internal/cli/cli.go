@@ -40,7 +40,6 @@ Usage:
   polyagent sandbox pause|resume|release [--wait] [--timeout <duration>] [--yes] <session-id>
   polyagent sandbox operation <session-id> <operation-id>
   polyagent sandbox policy show
-  polyagent sandbox policy set --max-instances <unlimited|count>
   polyagent sandbox policy set --expected-revision <revision> --file <path|->
 
 Environment overrides:

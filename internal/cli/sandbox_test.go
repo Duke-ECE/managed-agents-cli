@@ -80,32 +80,65 @@ func TestSandboxReleaseWaitsForOperationWithWorkspaceGeneration(t *testing.T) {
 	}
 }
 
-func TestSandboxListFollowsPagesAndKeepsUncertainEntries(t *testing.T) {
+func TestSandboxListUsesOwnerSessionsAndWorkspaces(t *testing.T) {
 	output, err := runAgainst(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/admin/sandboxes" {
-			t.Errorf("unexpected API path: %s", r.URL.Path)
-		}
-		switch r.URL.Query().Get("page_token") {
-		case "":
-			fmt.Fprint(w, `{"entries":[{"workspace":{"workspace_id":"released","phase":"WORKSPACE_PHASE_RELEASED"}}],"next_page_token":"page-2"}`)
-		case "page-2":
-			fmt.Fprint(w, `{"entries":[{"workspace":{"workspace_id":"uncertain","phase":"WORKSPACE_PHASE_UNKNOWN"},"sessions":[{"session_id":"sess-test"}]}]}`)
+		switch r.URL.Path {
+		case "/api/sessions":
+			if r.URL.Query().Get("limit") != "50" {
+				t.Errorf("unexpected session page limit: %s", r.URL.Query().Get("limit"))
+			}
+			switch r.URL.Query().Get("offset") {
+			case "0":
+				fmt.Fprint(w, `{"sessions":[{"id":"sess-a","title":"A","status":"active"}],"has_more":true}`)
+			case "1":
+				fmt.Fprint(w, `{"sessions":[{"id":"sess-b","title":"B","status":"ended"},{"id":"sess-c","title":"C","status":"active"}],"has_more":false}`)
+			default:
+				t.Errorf("unexpected session page offset: %s", r.URL.Query().Get("offset"))
+				http.NotFound(w, r)
+			}
+		case "/api/sessions/sess-a/workspace", "/api/sessions/sess-b/workspace":
+			fmt.Fprint(w, `{"workspace":{"workspace_id":"ws-a","phase":"WORKSPACE_PHASE_READY","save_state":"WORKSPACE_SAVE_STATE_SAVED","generation":"2","active_tasks":"1","idle_deadline":"2026-12-29T20:00:00Z"}}`)
+		case "/api/sessions/sess-c/workspace":
+			fmt.Fprint(w, `{"workspace":{"workspace_id":"ws-c","phase":"WORKSPACE_PHASE_UNKNOWN"}}`)
 		default:
+			t.Errorf("unexpected API path: %s", r.URL.Path)
 			http.NotFound(w, r)
 		}
 	}, "sandbox", "list", "--json")
-	if err != nil || strings.Contains(output, `"released"`) || !strings.Contains(output, `"sess-test"`) {
-		t.Fatalf("got %q, %v", output, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Entries []struct {
+			Workspace map[string]any `json:"workspace"`
+			Sessions  []struct {
+				SessionID string `json:"session_id"`
+			} `json:"sessions"`
+		} `json:"entries"`
+		Counts map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Entries) != 2 || len(result.Entries[0].Sessions) != 2 {
+		t.Fatalf("unexpected entries: %s", output)
+	}
+	if result.Entries[0].Workspace["workspace_id"] != "ws-a" || !strings.Contains(output, `"idle_deadline":"2026-12-29T20:00:00Z"`) {
+		t.Fatalf("workspace fields were not preserved: %s", output)
+	}
+	if result.Counts["current"] != 2 || result.Counts["running"] != 1 || result.Counts["needs_inspection"] != 1 ||
+		result.Counts["files_saved"] != 1 || result.Counts["active_tasks"] != 1 {
+		t.Fatalf("unexpected counts: %+v", result.Counts)
 	}
 }
 
 func TestSandboxPolicyUsesExpectedRevision(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.json")
-	if err := os.WriteFile(path, []byte(`{"idle_pause_enabled":true,"idle_timeout_seconds":"60"}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"idle_pause_enabled":true,"idle_timeout_seconds":"45","sleep_retention_seconds":"3600"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	output, err := runAgainst(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut || r.URL.Path != "/api/admin/workspace-policy" {
+		if r.Method != http.MethodPut || r.URL.Path != "/api/sandboxes/policy" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 		var update struct {
@@ -116,46 +149,13 @@ func TestSandboxPolicyUsesExpectedRevision(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 			t.Error(err)
 		}
-		if update.Expected != "3" || update.ID == "" || update.Policy["idle_pause_enabled"] != true {
+		if update.Expected != "3" || update.ID == "" || update.Policy["idle_pause_enabled"] != true ||
+			update.Policy["idle_timeout_seconds"] != "45" || update.Policy["sleep_retention_seconds"] != "3600" {
 			t.Error("policy request is missing a revision, request ID, or policy")
 		}
 		fmt.Fprint(w, `{"revision":{"revision":"4"}}`)
 	}, "sandbox", "policy", "set", "--expected-revision", "3", "--file", path)
 	if err != nil || !strings.Contains(output, `"4"`) {
 		t.Fatalf("got %q, %v", output, err)
-	}
-}
-
-func TestSandboxCapacityUpdatePreservesLifecycleSettings(t *testing.T) {
-	for _, tc := range []struct{ input, encoded string }{{"2", `"2"`}, {"unlimited", `"0"`}} {
-		t.Run(tc.input, func(t *testing.T) {
-			output, err := runAgainst(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/admin/workspace-policy" {
-					t.Errorf("unexpected path: %s", r.URL.Path)
-				}
-				switch r.Method {
-				case http.MethodGet:
-					fmt.Fprint(w, `{"current":{"revision":"7","policy":{"idle_pause_enabled":true,"idle_timeout_seconds":"60","max_allocated_instances":"3"}}}`)
-				case http.MethodPut:
-					var body struct {
-						Revision string                     `json:"expected_revision"`
-						Policy   map[string]json.RawMessage `json:"policy"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Error(err)
-					}
-					if body.Revision != "7" || string(body.Policy["max_allocated_instances"]) != tc.encoded ||
-						string(body.Policy["idle_timeout_seconds"]) != `"60"` || string(body.Policy["idle_pause_enabled"]) != "true" {
-						t.Errorf("unexpected policy update: %+v", body)
-					}
-					fmt.Fprint(w, `{"revision":{"revision":"8"}}`)
-				default:
-					http.NotFound(w, r)
-				}
-			}, "sandbox", "policy", "set", "--max-instances", tc.input)
-			if err != nil || !strings.Contains(output, `"8"`) {
-				t.Fatalf("got %q, %v", output, err)
-			}
-		})
 	}
 }

@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	ownedWorkspacesPath  = "/api/workspaces"
-	sandboxInventoryPath = "/api/admin/sandboxes"
-	sandboxPolicyPath    = "/api/admin/workspace-policy"
+	ownedWorkspacesPath = "/api/workspaces"
+	ownerSessionsPath   = "/api/sessions"
+	sandboxPolicyPath   = "/api/sandboxes/policy"
 )
 
 // Both directory endpoints can omit their repeated field on an empty page.
@@ -93,97 +93,180 @@ func workspaces(ctx context.Context, args []string, api platform.API, out, errOu
 }
 
 type sandboxWorkspace struct {
-	ID         string `json:"workspace_id"`
-	Generation string `json:"generation"`
-	Phase      string `json:"phase"`
-	SaveState  string `json:"save_state"`
+	ID          string `json:"workspace_id"`
+	Generation  string `json:"generation"`
+	Phase       string `json:"phase"`
+	SaveState   string `json:"save_state"`
+	ActiveTasks string `json:"active_tasks"`
+}
+
+type sandboxSession struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 type sandboxEntry struct {
-	Workspace  sandboxWorkspace  `json:"workspace"`
-	InstanceID string            `json:"instance_id"`
-	Sessions   []json.RawMessage `json:"sessions"`
+	key       string
+	workspace sandboxWorkspace
+	raw       json.RawMessage
+	sessions  []sandboxSession
 }
 
-func (entry sandboxEntry) status() string {
-	switch entry.Workspace.Phase {
+func sandboxStatus(phase string) string {
+	switch phase {
 	case "WORKSPACE_PHASE_READY", "WORKSPACE_PHASE_BUSY":
-		if entry.InstanceID != "" {
-			return "running"
-		}
+		return "running"
 	case "WORKSPACE_PHASE_SLEEPING":
-		if entry.InstanceID != "" {
-			return "sleeping"
-		}
+		return "sleeping"
 	case "WORKSPACE_PHASE_PROVISIONING", "WORKSPACE_PHASE_RESTORING", "WORKSPACE_PHASE_PAUSING",
 		"WORKSPACE_PHASE_RESUMING", "WORKSPACE_PHASE_ARCHIVING", "WORKSPACE_PHASE_RELEASING":
 		return "transitioning"
 	case "WORKSPACE_PHASE_ABSENT", "WORKSPACE_PHASE_RELEASED":
-		if entry.InstanceID == "" {
-			return "inactive"
-		}
+		return "inactive"
 	}
 	return "needs-inspection"
+}
+
+type cliSession struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+func readSessionPages(ctx context.Context, api platform.API) ([]cliSession, error) {
+	sessions := []cliSession{}
+	offset := 0
+	for {
+		data, err := api.JSON(ctx, http.MethodGet, ownerSessionsPath+"?limit=50&offset="+strconv.Itoa(offset), nil)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Sessions []cliSession `json:"sessions"`
+			HasMore  bool         `json:"has_more"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, page.Sessions...)
+		if !page.HasMore || len(page.Sessions) == 0 {
+			return sessions, nil
+		}
+		offset += len(page.Sessions)
+	}
 }
 
 func sandboxList(ctx context.Context, args []string, api platform.API, out, errOut io.Writer) error {
 	flags := flag.NewFlagSet("sandbox list", flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	filter := flags.String("status", "current", "current, all, running, sleeping, transitioning, needs-inspection, or inactive")
-	asJSON := flags.Bool("json", false, "print JSON, including linked sessions and lifecycle timestamps")
+	filter := flags.String("status", "current", "current, running, sleeping, transitioning, or needs-inspection")
+	asJSON := flags.Bool("json", false, "print JSON, including workspace fields and linked sessions")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || !slices.Contains([]string{"current", "all", "running", "sleeping", "transitioning", "needs-inspection", "inactive"}, *filter) {
+	if flags.NArg() != 0 || !slices.Contains([]string{"current", "running", "sleeping", "transitioning", "needs-inspection"}, *filter) {
 		return errors.New("usage: polyagent sandbox list [--status <filter>] [--json]")
 	}
-	rows, err := readWorkspacePages(ctx, api, sandboxInventoryPath, "entries")
+	sessions, err := readSessionPages(ctx, api)
 	if err != nil {
 		return err
 	}
-	shown := make([]json.RawMessage, 0, len(rows))
-	counts := map[string]int{"instances_tracked": 0, "running": 0, "sleeping": 0, "transitioning": 0, "needs_inspection": 0}
-	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if !*asJSON {
-		fmt.Fprintln(writer, "INSTANCE\tWORKSPACE\tSTATUS\tFILES\tSESSIONS")
-	}
-	for _, row := range rows {
-		var entry sandboxEntry
-		if err := json.Unmarshal(row, &entry); err != nil {
-			return err
-		}
-		status := entry.status()
-		if entry.InstanceID != "" {
-			counts["instances_tracked"]++
-		}
-		switch status {
-		case "running", "sleeping", "transitioning":
-			counts[status]++
-		case "needs-inspection":
-			counts["needs_inspection"]++
-		}
-		if *filter != "all" && status != *filter && !(*filter == "current" && status != "inactive") {
+	entries := map[string]*sandboxEntry{}
+	order := make([]string, 0)
+	failures := 0
+	var lastErr error
+	for _, session := range sessions {
+		raw, err := api.JSON(ctx, http.MethodGet, workspacePath(session.ID), nil)
+		if err != nil {
+			failures++
+			lastErr = err
 			continue
 		}
-		if *asJSON {
-			shown = append(shown, row)
-		} else {
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\n", entry.InstanceID, entry.Workspace.ID,
-				strings.ToLower(strings.TrimPrefix(entry.Workspace.Phase, "WORKSPACE_PHASE_")),
-				strings.ToLower(strings.TrimPrefix(entry.Workspace.SaveState, "WORKSPACE_SAVE_STATE_")), len(entry.Sessions))
+		var response struct {
+			Workspace json.RawMessage `json:"workspace"`
 		}
+		if err := json.Unmarshal(raw, &response); err != nil || len(response.Workspace) == 0 || string(response.Workspace) == "null" {
+			failures++
+			lastErr = errors.New("workspace status is unavailable")
+			continue
+		}
+		var workspace sandboxWorkspace
+		if err := json.Unmarshal(response.Workspace, &workspace); err != nil {
+			return err
+		}
+		key := workspace.ID
+		if key == "" {
+			key = session.ID
+		}
+		entry := entries[key]
+		if entry == nil {
+			entry = &sandboxEntry{key: key, workspace: workspace, raw: response.Workspace}
+			entries[key] = entry
+			order = append(order, key)
+		}
+		entry.sessions = append(entry.sessions, sandboxSession{SessionID: session.ID, Title: session.Title, Status: session.Status})
+	}
+	if len(sessions) > 0 && len(entries) == 0 && lastErr != nil {
+		return lastErr
+	}
+	if failures > 0 {
+		fmt.Fprintf(errOut, "warning: %d workspace status requests failed\n", failures)
+	}
+	counts := map[string]int{"current": 0, "running": 0, "sleeping": 0, "transitioning": 0, "needs_inspection": 0, "files_saved": 0, "active_tasks": 0}
+	shown := make([]*sandboxEntry, 0, len(order))
+	for _, key := range order {
+		entry := entries[key]
+		status := sandboxStatus(entry.workspace.Phase)
+		if status != "inactive" {
+			counts["current"]++
+			if status == "needs-inspection" {
+				counts["needs_inspection"]++
+			} else {
+				counts[status]++
+			}
+		}
+		if entry.workspace.SaveState == "WORKSPACE_SAVE_STATE_SAVED" {
+			counts["files_saved"]++
+		}
+		if tasks, err := strconv.Atoi(entry.workspace.ActiveTasks); err == nil && tasks > 0 {
+			counts["active_tasks"] += tasks
+		}
+		if *filter == "current" {
+			if status == "inactive" {
+				continue
+			}
+		} else if status != *filter {
+			continue
+		}
+		shown = append(shown, entry)
 	}
 	if *asJSON {
+		type jsonEntry struct {
+			Workspace json.RawMessage  `json:"workspace"`
+			Sessions  []sandboxSession `json:"sessions,omitempty"`
+		}
+		rows := make([]jsonEntry, 0, len(shown))
+		for _, entry := range shown {
+			rows = append(rows, jsonEntry{Workspace: entry.raw, Sessions: entry.sessions})
+		}
 		return json.NewEncoder(out).Encode(struct {
-			Entries []json.RawMessage `json:"entries"`
-			Counts  map[string]int    `json:"counts"`
-		}{Entries: shown, Counts: counts})
+			Entries []jsonEntry    `json:"entries"`
+			Counts  map[string]int `json:"counts"`
+		}{Entries: rows, Counts: counts})
+	}
+	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(writer, "WORKSPACE\tSTATUS\tFILES\tSESSIONS")
+	for _, entry := range shown {
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%d\n", entry.key, sandboxStatus(entry.workspace.Phase),
+			strings.ToLower(strings.TrimPrefix(entry.workspace.SaveState, "WORKSPACE_SAVE_STATE_")), len(entry.sessions))
 	}
 	if err := writer.Flush(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "\nTracked: %d  Running: %d  Sleeping: %d  Transitioning: %d  Need inspection: %d\n",
-		counts["instances_tracked"], counts["running"], counts["sleeping"], counts["transitioning"], counts["needs_inspection"])
+	_, err = fmt.Fprintf(out, "\nCurrent: %d  Running: %d  Sleeping: %d  Transitioning: %d  Need inspection: %d\nFiles saved: %d  Active tasks: %d\n",
+		counts["current"], counts["running"], counts["sleeping"], counts["transitioning"], counts["needs_inspection"],
+		counts["files_saved"], counts["active_tasks"])
 	return err
 }
 
@@ -307,7 +390,7 @@ func sandboxAction(ctx context.Context, action string, args []string, api platfo
 }
 
 func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.Reader, out, errOut io.Writer) error {
-	usage := errors.New("usage: polyagent sandbox policy show | set --max-instances <unlimited|count> | set --expected-revision <revision> --file <path|->")
+	usage := errors.New("usage: polyagent sandbox policy show | set --expected-revision <revision> --file <path|->")
 	if len(args) == 1 && args[0] == "show" {
 		return requestJSON(ctx, api, http.MethodGet, sandboxPolicyPath, nil, out)
 	}
@@ -318,18 +401,11 @@ func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.R
 	flags.SetOutput(errOut)
 	revision := flags.Int64("expected-revision", 0, "revision read from sandbox policy show")
 	path := flags.String("file", "", "policy JSON object; use - for stdin")
-	maxInstances := flags.String("max-instances", "", "deployment instance limit, or unlimited")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return usage
-	}
-	if *maxInstances != "" {
-		if *path != "" || *revision != 0 {
-			return usage
-		}
-		return setSandboxCapacity(ctx, api, *maxInstances, out)
 	}
 	if *path == "" || *revision <= 0 {
 		return usage
@@ -350,38 +426,12 @@ func sandboxPolicy(ctx context.Context, args []string, api platform.API, in io.R
 	if len(data) > 1<<16 || json.Unmarshal(data, &policy) != nil || len(policy) == 0 {
 		return errors.New("expected a nonempty policy JSON object of at most 64 KiB")
 	}
-	return writeSandboxPolicy(ctx, api, strconv.FormatInt(*revision, 10), policy, out)
-}
-
-func setSandboxCapacity(ctx context.Context, api platform.API, input string, out io.Writer) error {
-	const field = "max_allocated_instances"
-	var limit int64
-	if !strings.EqualFold(input, "unlimited") {
-		var err error
-		limit, err = strconv.ParseInt(input, 10, 32)
-		if err != nil || limit < 0 {
-			return errors.New("max-instances must be unlimited or a nonnegative integer up to 2147483647")
+	for _, field := range []string{"idle_pause_enabled", "idle_timeout_seconds", "sleep_retention_seconds"} {
+		if _, ok := policy[field]; !ok {
+			return fmt.Errorf("policy must include %s", field)
 		}
 	}
-	data, err := api.JSON(ctx, http.MethodGet, sandboxPolicyPath, nil)
-	if err != nil {
-		return err
-	}
-	var response struct {
-		Current struct {
-			Revision string                     `json:"revision"`
-			Policy   map[string]json.RawMessage `json:"policy"`
-		} `json:"current"`
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return err
-	}
-	current := response.Current
-	if _, supported := current.Policy[field]; !supported || current.Revision == "" {
-		return errors.New("deployment instance capacity is unavailable on this server")
-	}
-	current.Policy[field] = json.RawMessage(strconv.Quote(strconv.FormatInt(limit, 10)))
-	return writeSandboxPolicy(ctx, api, current.Revision, current.Policy, out)
+	return writeSandboxPolicy(ctx, api, strconv.FormatInt(*revision, 10), policy, out)
 }
 
 func writeSandboxPolicy(ctx context.Context, api platform.API, revision string, policy map[string]json.RawMessage, out io.Writer) error {
