@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Duke-ECE/managed-agents-cli/internal/platform"
@@ -117,5 +118,45 @@ func TestAgentCreateAndArchiveRoutes(t *testing.T) {
 	}
 	if !created || !archived {
 		t.Fatalf("created=%v archived=%v", created, archived)
+	}
+}
+
+func TestSharedSSEContract(t *testing.T) {
+	path := os.Getenv("POLYAGENT_SSE_FIXTURE")
+	if path == "" {
+		t.Skip("run make verify from polyagent-deploy to supply the shared fixture")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Stream string
+		Events []json.RawMessage
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var actual []json.RawMessage
+	err = consumeSSE(iotest.OneByteReader(strings.NewReader(fixture.Stream)), func(event string, payload json.RawMessage) error {
+		row, err := json.Marshal([]any{event, payload})
+		if err == nil {
+			actual = append(actual, row)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(fixture.Events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(actual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(want, got) {
+		t.Fatalf("received %s, want %s", got, want)
 	}
 }
