@@ -54,6 +54,8 @@ polyagent sessions info <session-id>
 polyagent sessions show <session-id>
 polyagent sessions permission <session-id> read-only|workspace-write
 polyagent sessions rename <session-id> "New title"
+polyagent sessions regenerate-title <session-id>
+polyagent sessions regenerate-titles [--limit N] [--apply]
 polyagent sessions end <session-id>
 polyagent sessions delete <session-id>
 
@@ -93,6 +95,22 @@ active session. The choice is persisted on the session, shown as the
 Switching is rejected while a turn is running or after the session has ended.
 `sessions show` remains the transcript command; `sessions info` returns the
 session record including its permission preset.
+
+`sessions regenerate-title <id>` regenerates the title of one owned session
+through `POST /api/sessions/:id/title/regenerate` and prints the returned
+title. `sessions regenerate-titles` is the separate owner-only batch command.
+It scans the signed-in owner's active and ended sessions through
+`/api/sessions` offset pagination and selects at most `--limit N` sessions
+(1–10, default 1) whose trimmed, case-folded title is missing, blank,
+`New chat`, `Untitled`, or `未命名`. Other titles are never selected. By
+default it is a dry run that prints JSON with the candidate IDs, current
+titles, and candidate count without calling the regenerate endpoint. With
+`--apply`, it re-reads each selected session, skips sessions whose title is
+no longer eligible (for example, a chat renamed before applying), and
+regenerates the remaining eligible sessions sequentially. The JSON summary
+reports applied titles and skipped sessions. Apply stops at the first API or
+provider failure, preserves the summary of earlier successes, and never
+retries a regenerate POST automatically.
 
 `keys create` prints the new API key secret once. Save it in the third-party application's secret manager; the CLI does not retain it. Integration API keys authenticate only `/api/sessions*`, while user login is required for account, agent, and key management. Do not put either key into client-side browser code.
 

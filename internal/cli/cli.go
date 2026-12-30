@@ -31,7 +31,7 @@ Usage:
   polyagent account password
   polyagent agents list|show <id>|create --file <path>|clone <id>|archive <id> [--yes]
   polyagent sessions create --agent <id> [--workspace <id>] [--permission <mode>]
-  polyagent sessions list|info <id>|show <id>|permission <id> <mode>|rename <id> <title>|end <id>|delete <id> [--yes]
+  polyagent sessions list|info <id>|show <id>|permission <id> <mode>|rename <id> <title>|regenerate-title <id>|regenerate-titles [--limit N] [--apply]|end <id>|delete <id> [--yes]
   polyagent keys list|create <name>|revoke <id> [--yes]
   polyagent chat [--events] [--permission <mode>] (--agent <id> [--workspace <id>] | --session <id>) <message>
   polyagent workspaces list [--json]
@@ -265,7 +265,7 @@ func agents(ctx context.Context, args []string, api platform.API, in io.Reader, 
 
 func sessions(ctx context.Context, args []string, api platform.API, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: polyagent sessions create|list|info|show|permission|rename|end|delete")
+		return errors.New("usage: polyagent sessions create|list|info|show|permission|rename|regenerate-title|regenerate-titles|end|delete")
 	}
 	switch args[0] {
 	case "create":
@@ -313,6 +313,13 @@ func sessions(ctx context.Context, args []string, api platform.API, in io.Reader
 			return err
 		}
 		return requestJSON(ctx, api, http.MethodPatch, "/api/sessions/"+url.PathEscape(args[1])+"/permission", map[string]string{"permission_mode": args[2]}, out)
+	case "regenerate-title":
+		if len(args) != 2 {
+			return errors.New("usage: polyagent sessions regenerate-title <id>")
+		}
+		return requestJSON(ctx, api, http.MethodPost, "/api/sessions/"+url.PathEscape(args[1])+"/title/regenerate", nil, out)
+	case "regenerate-titles":
+		return regenerateTitles(ctx, args[1:], api, out, errOut)
 	case "rename":
 		if len(args) != 3 {
 			return errors.New("usage: polyagent sessions rename <id> <title>")
