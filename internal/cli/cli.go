@@ -30,10 +30,10 @@ Usage:
   polyagent account email <address>
   polyagent account password
   polyagent agents list|show <id>|create --file <path>|clone <id>|archive <id> [--yes]
-  polyagent sessions create --agent <id> [--workspace <id>]
-  polyagent sessions list|show <id>|rename <id> <title>|end <id>|delete <id> [--yes]
+  polyagent sessions create --agent <id> [--workspace <id>] [--permission <mode>]
+  polyagent sessions list|info <id>|show <id>|permission <id> <mode>|rename <id> <title>|end <id>|delete <id> [--yes]
   polyagent keys list|create <name>|revoke <id> [--yes]
-  polyagent chat [--events] (--agent <id> [--workspace <id>] | --session <id>) <message>
+  polyagent chat [--events] [--permission <mode>] (--agent <id> [--workspace <id>] | --session <id>) <message>
   polyagent workspaces list [--json]
   polyagent sandbox list [--status <filter>] [--json]
   polyagent sandbox show <session-id>
@@ -265,7 +265,7 @@ func agents(ctx context.Context, args []string, api platform.API, in io.Reader, 
 
 func sessions(ctx context.Context, args []string, api platform.API, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: polyagent sessions create|list|show|rename|end|delete")
+		return errors.New("usage: polyagent sessions create|list|info|show|permission|rename|end|delete")
 	}
 	switch args[0] {
 	case "create":
@@ -273,13 +273,19 @@ func sessions(ctx context.Context, args []string, api platform.API, in io.Reader
 		flags.SetOutput(errOut)
 		agent := flags.String("agent", "", "accessible agent ID")
 		workspace := flags.String("workspace", "", "owned workspace ID")
+		permission := flags.String("permission", "", "read-only or workspace-write (default workspace-write)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *agent == "" || flags.NArg() != 0 {
-			return errors.New("usage: polyagent sessions create --agent <id> [--workspace <id>]")
+			return errors.New("usage: polyagent sessions create --agent <id> [--workspace <id>] [--permission <mode>]")
 		}
-		return requestJSON(ctx, api, http.MethodPost, "/api/sessions", sessionRequest{AgentID: *agent, WorkspaceID: *workspace}, out)
+		if err := validatePermissionMode(*permission); err != nil {
+			return err
+		}
+		return requestJSON(ctx, api, http.MethodPost, "/api/sessions", sessionRequest{
+			AgentID: *agent, WorkspaceID: *workspace, PermissionMode: *permission,
+		}, out)
 	case "list":
 		if len(args) != 1 {
 			return errors.New("usage: polyagent sessions list")
@@ -288,12 +294,25 @@ func sessions(ctx context.Context, args []string, api platform.API, in io.Reader
 		if err != nil {
 			return err
 		}
-		return renderList(data, "sessions", []string{"ID", "TITLE", "STATUS", "AGENT", "LAST ACTIVE"}, []string{"id", "title", "status", "agent_id", "last_active"}, out)
+		return renderList(data, "sessions", []string{"ID", "TITLE", "STATUS", "PERMISSION", "AGENT", "LAST ACTIVE"}, []string{"id", "title", "status", "permission_mode", "agent_id", "last_active"}, out)
+	case "info":
+		if len(args) != 2 {
+			return errors.New("usage: polyagent sessions info <id>")
+		}
+		return requestJSON(ctx, api, http.MethodGet, "/api/sessions/"+url.PathEscape(args[1]), nil, out)
 	case "show":
 		if len(args) != 2 {
 			return errors.New("usage: polyagent sessions show <id>")
 		}
 		return requestJSON(ctx, api, http.MethodGet, "/api/sessions/"+url.PathEscape(args[1])+"/messages?limit=50", nil, out)
+	case "permission":
+		if len(args) != 3 {
+			return errors.New("usage: polyagent sessions permission <id> <read-only|workspace-write>")
+		}
+		if err := validatePermissionMode(args[2]); err != nil {
+			return err
+		}
+		return requestJSON(ctx, api, http.MethodPatch, "/api/sessions/"+url.PathEscape(args[1])+"/permission", map[string]string{"permission_mode": args[2]}, out)
 	case "rename":
 		if len(args) != 3 {
 			return errors.New("usage: polyagent sessions rename <id> <title>")
@@ -352,8 +371,16 @@ func keys(ctx context.Context, args []string, api platform.API, in io.Reader, ou
 }
 
 type sessionRequest struct {
-	AgentID     string `json:"agent_id"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
+	AgentID        string `json:"agent_id"`
+	WorkspaceID    string `json:"workspace_id,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+}
+
+func validatePermissionMode(mode string) error {
+	if mode == "" || mode == "read-only" || mode == "workspace-write" {
+		return nil
+	}
+	return errors.New("permission must be read-only or workspace-write")
 }
 
 func chat(ctx context.Context, args []string, api platform.API, out, errOut io.Writer) error {
@@ -362,16 +389,22 @@ func chat(ctx context.Context, args []string, api platform.API, out, errOut io.W
 	agent := flags.String("agent", "", "existing accessible agent ID")
 	session := flags.String("session", "", "existing session ID")
 	workspace := flags.String("workspace", "", "owned workspace ID for a new session")
+	permission := flags.String("permission", "", "read-only or workspace-write for a new session")
 	events := flags.Bool("events", false, "emit newline-delimited JSON events")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if (*agent == "") == (*session == "") || (*workspace != "" && *session != "") || flags.NArg() != 1 {
-		return errors.New("usage: polyagent chat [--events] (--agent <id> [--workspace <id>] | --session <id>) <message>")
+	if (*agent == "") == (*session == "") || (*workspace != "" && *session != "") || (*permission != "" && *session != "") || flags.NArg() != 1 {
+		return errors.New("usage: polyagent chat [--events] [--permission <mode>] (--agent <id> [--workspace <id>] | --session <id>) <message>")
+	}
+	if err := validatePermissionMode(*permission); err != nil {
+		return err
 	}
 	id := *session
 	if id == "" {
-		data, err := api.JSON(ctx, http.MethodPost, "/api/sessions", sessionRequest{AgentID: *agent, WorkspaceID: *workspace})
+		data, err := api.JSON(ctx, http.MethodPost, "/api/sessions", sessionRequest{
+			AgentID: *agent, WorkspaceID: *workspace, PermissionMode: *permission,
+		})
 		if err != nil {
 			return err
 		}

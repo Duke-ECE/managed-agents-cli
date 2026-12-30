@@ -49,8 +49,10 @@ polyagent agents clone <agent-id>
 polyagent agents archive <agent-id>
 
 polyagent sessions list
-polyagent sessions create --agent <agent-id> [--workspace <workspace-id>]
+polyagent sessions create --agent <agent-id> [--workspace <workspace-id>] [--permission read-only|workspace-write]
+polyagent sessions info <session-id>
 polyagent sessions show <session-id>
+polyagent sessions permission <session-id> read-only|workspace-write
 polyagent sessions rename <session-id> "New title"
 polyagent sessions end <session-id>
 polyagent sessions delete <session-id>
@@ -59,7 +61,7 @@ polyagent keys list
 polyagent keys create "server integration"
 polyagent keys revoke <key-id>
 
-polyagent chat --agent <agent-id> "Hello"
+polyagent chat --agent <agent-id> [--permission read-only|workspace-write] "Hello"
 polyagent chat --session <session-id> "Continue"
 polyagent logout
 ```
@@ -79,6 +81,18 @@ The built-in Default assistant has agent ID `a0000000-0000-0000-0000-00000000000
 For a custom model, supply `llm_mode: "custom"`, `llm_api_key`, `llm_base_url`, and `llm_model`. `llm_api_key` is write-only in the backend. Use `--file -` to read the create JSON from stdin when you do not want the provider key in a file.
 
 Archive, end, delete, and revoke ask for confirmation; pass `--yes` in scripts. `sessions delete` permanently purges the transcript. Session list and transcript commands currently show the first/latest 50 records; pagination will be added after the initial CLI release.
+
+Each session has a file-access preset. `workspace-write` is the default and
+keeps the read, write, edit, and bash tools. `read-only` exposes inspection
+only: file changes and shell commands are unavailable. `sessions create
+--permission` chooses the preset for a new session, and `chat --permission`
+does the same when it creates a session from `--agent`; passing `--permission`
+with `--session` is rejected. `sessions permission <id> <mode>` switches an
+active session. The choice is persisted on the session, shown as the
+`PERMISSION` column by `sessions list`, and returned by `sessions info`.
+Switching is rejected while a turn is running or after the session has ended.
+`sessions show` remains the transcript command; `sessions info` returns the
+session record including its permission preset.
 
 `keys create` prints the new API key secret once. Save it in the third-party application's secret manager; the CLI does not retain it. Integration API keys authenticate only `/api/sessions*`, while user login is required for account, agent, and key management. Do not put either key into client-side browser code.
 
